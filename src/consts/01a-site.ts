@@ -8,8 +8,8 @@ const currentYear = new Date().getFullYear();
 export const YEARS_EXPERIENCE = currentYear - CAREER_SINCE;
 export const YEARS_REMOTE = currentYear - REMOTE_SINCE;
 
-const SITE_CITY = "Kuala Lumpur";
-const SITE_COUNTRY = "Malaysia";
+const SITE_CITY = "Casablanca";
+const SITE_COUNTRY = "Morocco";
 
 export const SITE = {
   URL: "https://ansezz.com",
@@ -23,9 +23,9 @@ export const SITE = {
   RESUME_URL: "/Anass-Ez-zouaine-Resume.pdf",
   CITY: SITE_CITY,
   COUNTRY: SITE_COUNTRY,
-  COUNTRY_CODE: "MY",
+  COUNTRY_CODE: "MA",
   LOCATION: `${SITE_CITY}, ${SITE_COUNTRY}`,
-  TZ: "GMT+8",
+  TZ: "Africa/Casablanca",
 };
 
 export const OWNER = {
