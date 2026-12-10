@@ -1,0 +1,165 @@
+---
+title: "Laravel 13.20 to 13.44 let clients choose their own IP"
+description: "With trustProxies(at: '*'), a client could set its own IP in Laravel 13.20.0 to 13.44.1. 13.45.0 fixes it, but a two-proxy setup now needs a real proxy list."
+publishDate: 2026-12-10
+category: laravel
+tags: [laravel, security, networking]
+featured: false
+draft: false
+heroImage:
+  url: "/blog/laravel-trust-proxies-wildcard-ip-spoofing/hero-5c767d46.webp"
+  alt: "Comic pop-art scene of a small yellow robot handing a hand-drawn name badge to a big blue guard robot at a striped gate, with the words PICK YOUR OWN IP"
+---
+
+I sent one request to a Laravel 13.44.1 app with `trustProxies(at: '*')` and the header `X-Forwarded-For: 9.9.9.9, 198.51.100.7`. The app said my IP was `9.9.9.9`. That is the address I made up.
+
+{/* prettier-ignore */}
+<Summary>
+- Laravel [13.45.0](https://github.com/laravel/framework/releases/tag/v13.45.0) fixes [GHSA-hr84-34m6-4g4j](https://github.com/laravel/framework/security/advisories/GHSA-hr84-34m6-4g4j), a medium severity IP spoofing bug. It affects 13.x from 13.20.0 to 13.44.1 when `trustProxies` is set to `*`.
+- In my local test, the old versions took the left-most `X-Forwarded-For` value as the client IP. A `throttle:3,1` route never returned a 429, because every request had a new "IP".
+- The fix returns `*` to its older meaning, which is to trust only the proxy that connects. With two proxies in front, you then see the first proxy's IP. The answer that is right in both cases is to list your proxies.
+</Summary>
+
+If your app sits behind a load balancer, your rate limits, allow lists and audit logs all read `$request->ip()`. This one setting decides what that returns.
+
+## What happened on 1 and 2 December
+
+The advisory is [GHSA-hr84-34m6-4g4j](https://github.com/laravel/framework/security/advisories/GHSA-hr84-34m6-4g4j), published on 2 December. It lists `>13.19.0, <13.45.0` as affected, so 13.20.0 through 13.44.1. It does not list 12.x. Severity is medium.
+
+The bug came from a fix. In July, [pull request #60726](https://github.com/laravel/framework/pull/60726) changed what `trustProxies(at: '*')` means. It shipped in 13.20.0. On 30 November, [pull request #62702](https://github.com/laravel/framework/pull/62702) reverted it. That shipped in [13.45.0](https://github.com/laravel/framework/releases/tag/v13.45.0) on 1 December.
+
+The text of #62702 says the old change allowed IP spoofing for apps using the wildcard, and names the Laravel Cloud, Forge and Vapor defaults. I did not test any of those. I only tested the framework.
+
+<TryThis>
+Run `composer show laravel/framework`. If you are on 13.x, you want 13.45.0 or later. Then search your code for `trustProxies(` and `TrustProxies`.
+</TryThis>
+
+## Why `*` was changed in the first place
+
+The change was not careless. [Issue #60725](https://github.com/laravel/framework/issues/60725) describes a real setup with more than one proxy in front of the app, a CDN and then a load balancer. With `*` meaning "only the proxy that called me", the app saw the CDN's address as the client. Every visitor looked like the CDN.
+
+The 13.x [docs on trusted proxies](https://laravel.com/docs/13.x/requests) say that if you use a cloud load balancer and you do not know its addresses, you may use `*` to trust all proxies. That sentence is why so many apps have the wildcard.
+
+#60726 made the wildcard really trust everything, so the left-most address in `X-Forwarded-For` won. That fixes the CDN case. It also means the client writes the answer.
+
+## The local check
+
+I built a stock Laravel app with two routes. `/ip` returns `$request->ip()`. `/limited` returns it too, behind `throttle:3,1`. I ran it on 3 December 2026, at 16:22 Africa/Casablanca (UTC+0), with the PHP built-in server, and set `trustProxies(at: '*')` with `X-Forwarded-For` as the trusted header.
+
+The "proxy" is curl on 127.0.0.1, so `REMOTE_ADDR` is always `127.0.0.1`. The addresses in the headers are made-up documentation IPs. Two headers matter:
+
+```bash
+# the client lied, the proxy appended the real address
+curl -H 'X-Forwarded-For: 9.9.9.9, 198.51.100.7' http://127.0.0.1:8097/ip
+
+# honest: client, then a CDN, then the proxy
+curl -H 'X-Forwarded-For: 1.1.1.1, 2.2.2.2' http://127.0.0.1:8097/ip
+```
+
+| Version, `at: '*'` | Lying client sees | Honest client behind a CDN sees |
+| -- | -- | -- |
+| 13.19.0 | `198.51.100.7` | `2.2.2.2` (the CDN) |
+| 13.20.0 | `9.9.9.9` (spoofed) | `1.1.1.1` |
+| 13.44.1 | `9.9.9.9` (spoofed) | `1.1.1.1` |
+| 13.45.0 | `198.51.100.7` | `2.2.2.2` (the CDN) |
+
+Read the table by column. In the middle column, 13.20.0 and 13.44.1 give the attacker the pen. In the right column, 13.19.0 and 13.45.0 give you the CDN's address, which is the exact problem issue #60725 reported.
+
+<Figure
+  src="/blog/laravel-trust-proxies-wildcard-ip-spoofing/inline-1.webp"
+  alt="Comic pop-art scene of a small yellow robot waving at the back, a blue robot handing an envelope to a big blue server robot who points at the middle robot and asks WHO IS THE CLIENT"
+  caption="With two hops, the server only meets the robot next to it."
+/>
+
+## A rate limit that never fires
+
+The spoof is not only a log problem. Laravel's `throttle` middleware keys on the client IP by default, and my test route used that default.
+
+I sent six requests to `/limited`. Each had a new left-most address, `10.0.0.1` through `10.0.0.6`, followed by the same real address. Status codes:
+
+| Version, `at: '*'` | Six requests to `throttle:3,1` |
+| -- | -- |
+| 13.19.0 | 200 200 200 429 429 429 |
+| 13.20.0 | 200 200 200 200 200 200 |
+| 13.44.1 | 200 200 200 200 200 200 |
+| 13.45.0 | 200 200 200 429 429 429 |
+
+On the affected versions, a login route with a throttle of five tries a minute would let one script try as many passwords as it likes. It only has to change a header. I tested the throttle middleware, not a login route, so check how yours builds its key.
+
+<Figure
+  src="/blog/laravel-trust-proxies-wildcard-ip-spoofing/inline-2.webp"
+  alt="Comic pop-art scene of a blue turnstile robot with a counter stuck at zero while yellow robots in different hats walk through, under the words NEW BADGE EVERY TIME"
+  caption="A new header each time looks like a new visitor."
+/>
+
+<PullQuote>The wildcard was never a way to say "I do not know my proxies". It was a way to say "believe the header".</PullQuote>
+
+## The fix has a catch
+
+13.45.0 puts the wildcard back to trusting only the caller. So the right column of the table is the old CDN problem again. If you run a CDN and a load balancer, and you use `*`, the app will show the CDN address as the client after you upgrade.
+
+That is a safe failure. It is wrong, but a client cannot choose it. Still, it is not what you want in your logs, and it can group every visitor behind one rate limit bucket. That is a different kind of outage.
+
+I think this is the part to take away. A wildcard cannot answer "how many hops are mine". Only you know that.
+
+## Name your proxies
+
+Give `trustProxies` the real addresses or CIDR ranges of the hops you run:
+
+<BeforeAfter beforeLabel="Believe the header" afterLabel="Name the hops">
+  <div slot="before">
+
+```php
+$middleware->trustProxies(at: '*');
+```
+
+Which address you get depends on the Laravel version.
+
+  </div>
+  <div slot="after">
+
+```php
+$middleware->trustProxies(at: [
+    '10.0.0.0/8',      // your load balancer range
+    '203.0.113.0/24',  // your CDN range, from its docs
+]);
+```
+
+The same answers on 13.19.0 to 13.45.0 in my test.
+
+  </div>
+</BeforeAfter>
+
+The ranges above are placeholders. Take the real ones from your own network and your CDN's published list. I did not check any provider's list, so I am not giving you one.
+
+With an explicit list, every version I ran gave the same answers. That includes 13.20.0 and 13.44.1. In my test I listed `127.0.0.1` and `2.2.2.2`:
+
+| Request | Result on all four versions |
+| -- | -- |
+| Lying client, `9.9.9.9, 198.51.100.7` | `198.51.100.7` |
+| Honest client behind a CDN, `1.1.1.1, 2.2.2.2` | `1.1.1.1` |
+| Six requests to `throttle:3,1` | 200 200 200 429 429 429 |
+
+The reason is how the header is read. Symfony, which sits under Laravel's request class, walks the list from the right and skips the addresses you trust. The first address it does not trust is the client. A made-up address on the left is never reached, because it sits behind a real one.
+
+<Callout type="note">
+I tested only `X-Forwarded-For`. I did not test the standard `Forwarded` header, Laravel 12.x, or a real CDN. The advisory lists 13.x only, and my numbers are from one simulated proxy hop.
+</Callout>
+
+## What I would check this week
+
+Update to 13.45.0 first. Then do these three checks:
+
+1. Grep for `trustProxies(at: '*')` and any `TrustProxies` middleware class. If you find it, write down how many proxies really sit in front of the app.
+2. Look at your logs after the upgrade. If many visitors now share one IP, that is the CDN case. Add the CDN ranges to the list.
+3. Look at what else reads `$request->ip()`: throttles, admin allow lists, geo rules, fraud flags. Those are the places a spoofed address mattered.
+
+If you self-host behind a reverse proxy such as Traefik, as [Coolify](https://coolify.io) does, the same question applies to your app. Ask what the proxy puts in `X-Forwarded-For`, and whether the app trusts it by name.
+
+<Takeaway>
+- Laravel 13.20.0 to 13.44.1 let a client pick its own `$request->ip()` when `trustProxies` is `*`. 13.45.0 reverts that.
+- After 13.45.0, `*` trusts only the proxy that connects. With a CDN and a load balancer, you will see the CDN address.
+- List your proxy hops as IPs or CIDR ranges. That gave the right answer on every version in my test.
+</Takeaway>
+
+Do you know how many proxies sit in front of your Laravel app?
