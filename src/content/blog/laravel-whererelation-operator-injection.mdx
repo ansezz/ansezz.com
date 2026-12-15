@@ -1,0 +1,165 @@
+---
+title: "Two characters can make whereRelation match every row"
+description: "Before Laravel 12.77.0 and 13.46.0, a value like <> passed as the short form of whereRelation, wherePivot or whereNot became the operator. Patch, then write the operator out."
+publishDate: 2026-12-15
+category: laravel
+tags: [laravel, security, databases]
+featured: false
+draft: false
+heroImage:
+  url: "/blog/laravel-whererelation-operator-injection/hero-88f4f884.webp"
+  alt: "Comic pop-art scene of a sneaky yellow robot holding up a card with the symbols <> while a TOKENS vault bursts open behind a blue guard robot, under the words MATCHES EVERY ROW!"
+---
+
+I sent `GET /whoami?token=<>` to a Laravel 13.45.0 app. The route looks up a user with `whereRelation('apiTokens', 'token', $input)`. It passed validation, ran a query with no raw SQL, and returned the admin.
+
+{/* prettier-ignore */}
+<Summary>
+- [GHSA-4829-mfp9-g3rr](https://github.com/laravel/framework/security/advisories/GHSA-4829-mfp9-g3rr) covers the two-argument short form of `whereRelation()`, `wherePivot()`, `whereNot()` and similar helpers. If the value you pass looks like an operator, Laravel used it as the operator.
+- In my local test on 13.45.0, `<>` and `!=` turned a token lookup into `token is not null`, so it matched every user who has a token. 13.46.0 and 12.77.0 bind the value instead.
+- If you updated to 12.76.0 last week, you are still exposed. The 12.x fix shipped two days later, in 12.77.0.
+</Summary>
+
+The [last post](/blog/laravel-forwarded-prefix-reset-links/) said "Update to 12.76.0 or 13.46.0." On 13.x that version covers this advisory too. On 12.x it does not. Running `composer audit` on a fresh 12.76.0 install flags exactly one advisory, and it is this one.
+
+## What the advisory says
+
+The advisory went public on 9 December 2026. Its summary is short. If user input is the second argument of `whereRelation('rel', 'col', $input)`, `wherePivot('col', $input)` or `whereNot('col', $input)`, "the input ends up in the operator slot instead of being treated as the value." With `<>` or `!=` the condition becomes `IS NOT NULL`.
+
+It also says what this is not: "This is a logic bypass in the query, not SQL injection. The value is still bound." That is why it is easy to miss. Every check you usually run for SQL injection passes. There is no raw SQL and no string building. The query is just asking a different question.
+
+Affected versions, from the advisory:
+
+| Branch | Affected | Fixed |
+| -- | -- | -- |
+| 13.x | 13.0.0 up to 13.45.x | [13.46.0](https://github.com/laravel/framework/releases/tag/v13.46.0), tagged 8 December |
+| 12.x | before 12.77.0 | [12.77.0](https://github.com/laravel/framework/releases/tag/v12.77.0), tagged 10 December |
+
+<TryThis>
+Run `composer audit` in your app. If it lists "Operator injection in the two-argument form of whereRelation(), wherePivot() and whereNot()", you are on an affected version.
+</TryThis>
+
+## Why where() was safe and its helpers were not
+
+`where('col', $value)` has always treated a two-argument call as "column equals value". It decides that by counting arguments: if `func_num_args() === 2`, the second argument is the value. So `where('token', '<>')` compares the column with the literal string `<>`.
+
+The helpers break that count. `whereRelation('apiTokens', 'token', $input)` takes three arguments, then forwards `$column, $operator, $value` to `where()`. Inside `where()` there are now three arguments, with `$value` as null. The short-form check never fires. If `$input` is a valid operator, Laravel keeps it as the operator, and a null value turns `<>` into `is not null` and `=` into `is null`.
+
+[Pull request #62805](https://github.com/laravel/framework/pull/62805) explains it the same way. It fixes 13.x by making each helper check its own argument count before it forwards. Its list goes well past the three names in the advisory title: `orWhereRelation()`, `withWhereRelation()`, `whereDoesntHaveRelation()`, the morph relation helpers, `orWherePivot()`, `firstWhere()` on many-to-many and has-many-through relations, `orWhereNot()`, `whereNone()` and a few more. [#62883](https://github.com/laravel/framework/pull/62883) backports it to 12.x.
+
+<Figure
+  src="/blog/laravel-whererelation-operator-injection/inline-1.webp"
+  alt="Comic pop-art machine with two slots labelled OPERATOR and VALUE, a yellow robot pushing a card with the symbols <> into the OPERATOR slot while a worried blue robot points at the empty VALUE slot, under the words WRONG SLOT!"
+  caption="The input was meant for the value slot. The helpers let it land in the operator slot."
+/>
+
+## The local check
+
+I ran this on 15 December 2026 with PHP 8.4.23 and SQLite. First a plain script with Eloquent on 12.76.0, 12.77.0, 13.45.0 and 13.46.0. Then two stock 13.45.0 and 13.46.0 apps on the built-in server, with three users (admin, bob, carol), two API tokens, and one pending team invite for carol.
+
+The routes look like code you might really have:
+
+```php
+$request->validate(['token' => 'required|string|max:64']);
+
+$user = User::whereRelation('apiTokens', 'token', $request->input('token'))->first();
+```
+
+```php
+$member = Team::find(1)->members()
+    ->wherePivot('invite_code', $request->input('code'))
+    ->first();
+```
+
+Here is what came back:
+
+| Request | 13.45.0 | 13.46.0 |
+| -- | -- | -- |
+| `/whoami?token=tok-bob-2b81de` | bob | bob |
+| `/whoami?token=wrong` | null | null |
+| `/whoami?token=<>` | admin | null |
+| `/whoami?token=!=` | admin | null |
+| `/whoami?token=>` | `InvalidArgumentException` | null |
+| `/invite?code=<>` | carol | null |
+| `/invite?code==` | admin | null |
+
+The SQL explains each row. On 13.45.0, `<>` produced `... and "token" is not null` with no bindings at all. `first()` then returned the first user who has any token, which was the admin in my seed data. The invite route with `<>` returned the pending invite without knowing its code. With `=` it matched the row where the code is null, which here is a member who already joined.
+
+Operators that need a value, such as `>` and `like`, threw "Illegal operator and value combination." That is an error page, not a bypass, but it is still a way to break a route on purpose.
+
+The script results matched across branches: 12.76.0 behaved like 13.45.0, and 12.77.0 like 13.46.0. Two more from the script. `whereNot('email', '<>')` became `not "email" is not null` and returned only the user with no email. `whereAny(['name', 'email'], '<>')` was already safe on the old versions, while `whereNone()` was not.
+
+<Callout type="note">
+I tested SQLite only. I did not test MySQL or PostgreSQL, the morph relation helpers, `withWhereRelation()`, has-many-through `firstWhere()`, upper-case operators, or 12.x over HTTP.
+</Callout>
+
+## Validation did not stop it
+
+`required|string|max:64` passed `<>` without complaint. It is a non-empty string of two characters. Most validation for tokens, codes and slugs looks like this, so it will not save you either.
+
+You could add a format rule, such as `alpha_dash` or a regex for your token shape. That is a fine idea for its own sake. But it puts the fix in the wrong place. The problem is not that the input looks strange. The problem is that the query builder let input choose the operator.
+
+<PullQuote>Binding the value protects the value. It does not protect the question you are asking.</PullQuote>
+
+## Write the operator out
+
+The fix that worked on every version I tested was the explicit form. Same route, one extra argument:
+
+<BeforeAfter beforeLabel="Short form" afterLabel="Operator written out">
+  <div slot="before">
+
+```php
+User::whereRelation(
+    'apiTokens', 'token', $token
+)->first();
+```
+
+On 13.45.0, `<>` returns the admin.
+
+  </div>
+  <div slot="after">
+
+```php
+User::whereRelation(
+    'apiTokens', 'token', '=', $token
+)->first();
+```
+
+`<>` is bound as a value. No match.
+
+  </div>
+</BeforeAfter>
+
+With the operator written out, 13.45.0 and 13.46.0 both returned null for `<>` and bob for bob's real token. The same held for `wherePivot('invite_code', '=', $code)` in the script, on all four versions.
+
+So I would argue for writing `'='` in any helper that takes request input, even after you patch. The patched short form is safe now. But the short form is only as safe as an argument count in a method you did not write, and this advisory shows how one forwarding layer can quietly break it.
+
+<Figure
+  src="/blog/laravel-whererelation-operator-injection/inline-2.webp"
+  alt="Comic pop-art scene of a confident blue robot stamping a big red equals sign on a QUERY FORM while a nervous yellow robot holding a card with the symbols <> stands by a locked vault, under the words SPELL IT OUT!"
+  caption="One extra argument, and the input can only ever be a value."
+/>
+
+## What changes when you update
+
+The fix changes behavior in two ways, and both can affect working code.
+
+First, from #62805: an operator-like value in the short form is now a literal. If you ever wrote `whereRelation('posts', 'published_at', '!=')` to mean "is not null", it now compares against the string `!=`. The PR says to use `whereNotNull()` or pass `null` as the value.
+
+Second, from [#62807](https://github.com/laravel/framework/pull/62807): a named `value:` with no operator now works. Before, `where('email', value: 'bob@example.com')` produced `"email" is null`. My script confirmed this on 12.76.0 and 13.45.0, where that call returned the user with no email. On 12.77.0 and 13.46.0 it returned bob. If you used named arguments this way, your queries were wrong before and correct now, so check any test that depended on the old result.
+
+## What I would do this week
+
+1. Update to 12.77.0 or 13.46.0. On 12.x, 12.76.0 is not enough.
+2. Search for the helpers: `rg -n "(whereRelation|orWhereRelation|wherePivot|orWherePivot|whereNot|orWhereNot|whereNone|whereDoesntHaveRelation)\(" app`. Look for calls where request input is the last argument and there is no operator.
+3. Add `'='` to those calls. It is a small diff and it does not depend on the framework version.
+4. Search for short-form calls that pass `'!='`, `'<>'` or `'='` on purpose as a null check, and replace them with `whereNotNull()` or `whereNull()` before you update.
+5. Write one test per lookup route that sends `<>` and expects no match.
+
+<Takeaway>
+- Before 12.77.0 and 13.46.0, the short form of `whereRelation()`, `wherePivot()`, `whereNot()` and related helpers used an operator-like value as the operator. `<>` matched every row with a non-null column.
+- It is not SQL injection, and validation like `required|string` does not catch it.
+- Patch, then write `'='` in every helper that takes request input.
+</Takeaway>
+
+Which of your lookups take a token, code or slug straight from the request, and how many of them skip the operator?
