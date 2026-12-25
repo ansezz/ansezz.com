@@ -1,0 +1,143 @@
+---
+title: "How ?x=webhook skipped CSRF and CORS checks in Laravel"
+description: "Before Laravel 12.78.0 and 13.49.0, wildcard except and CORS patterns like *webhook* matched the query string. Update, then drop leading wildcards."
+publishDate: 2026-12-25
+category: laravel
+tags: [laravel, security, middleware]
+featured: false
+draft: false
+heroImage:
+  url: "/blog/laravel-except-cors-wildcard-query-bypass/hero-8749127d.webp"
+  alt: "Comic pop-art scene of a sneaky yellow robot holding up a card reading ?x=webhook to slip past a startled blue guard robot at an open CSRF vault, under the words QUERY BYPASS!"
+---
+
+I sent `POST /account/delete?x=webhook` with no CSRF token to a Laravel 13.48.0 middleware stack configured with `except: ['*webhook*']`. The request passed with HTTP 200. Remove `?x=webhook`, and the exact same route threw a 419 `TokenMismatchException`.
+
+{/* prettier-ignore */}
+<Summary>
+- Before Laravel 12.78.0 and 13.49.0 (22 December 2026), CSRF `except`, maintenance mode `except` and `cors.paths` all matched patterns against `$request->fullUrlIs()`, which includes the query string.
+- A leading-wildcard pattern without `/` or `:` (such as `*webhook*`, `*api*` or `*health*`) matched any route in the app when a client appended `?x=webhook`, `?x=api` or `?x=health`.
+- [PR #62939](https://github.com/laravel/framework/pull/62939) fixes both `ExcludesPaths` and `HandleCors`, and it shipped without a security advisory, so `composer audit` will not warn you on 13.48.0.
+</Summary>
+
+If you rely on `composer audit` to tell you when to patch, this one stays quiet. Running `composer audit` on a fresh 13.48.0 install returned zero advisories. The fix landed in regular patch releases, 12.78.0 and 13.49.0, on 22 December 2026.
+
+## Three middlewares, one shared line
+
+Laravel checks exclusion and path lists in two places: the `ExcludesPaths` trait and `HandleCors`. `ExcludesPaths` is used by `PreventRequestForgery` (and its deprecated `ValidateCsrfToken` subclass) as well as `PreventRequestsDuringMaintenance`. `HandleCors` keeps its own `hasMatchingPath()` method for `config/cors.php`.
+
+Before 12.78.0 and 13.49.0, both places ran the same check:
+
+```php
+if ($request->fullUrlIs($except) || $request->is($except)) {
+    return true;
+}
+```
+
+`$request->is()` checks only the decoded request path. `$request->fullUrlIs()` checks the full URL, including scheme, host, port, path and query string. So when a config entry starts with `*`, that leading wildcard swallows the scheme, host, path and `?`, and lets the rest of the pattern match any text in the query string.
+
+One line opened three doors:
+
+- CSRF `except: ['*webhook*']`: `POST /account/delete?x=webhook` skipped CSRF verification.
+- `cors.paths => ['*api*']`: `GET /account/settings?x=api` received `Access-Control-Allow-Origin` headers.
+- Maintenance mode `except: ['*health*']`: `GET /admin?x=health` bypassed the 503 maintenance gate.
+
+<Figure
+  src="/blog/laravel-except-cors-wildcard-query-bypass/inline-1.webp"
+  alt="Comic pop-art illustration of three open vault doors labelled CSRF, CORS, and 503 while a mischievous yellow robot holds up a card reading ?api=1 past a startled blue guard robot, under the words ONE LINE, THREE DOORS!"
+  caption="ExcludesPaths and HandleCors shared the same fullUrlIs() check, so one query parameter could trip CSRF, CORS or maintenance mode rules."
+/>
+
+## How fullUrlIs() stayed for nearly nine years
+
+This was not a recent regression. The git history in [PR #62939](https://github.com/laravel/framework/pull/62939) traces it back to Laravel 5.5 in January 2018.
+
+First, [PR #22619](https://github.com/laravel/framework/pull/22619) (merged 2 January 2018) added full-URL support to CSRF exclusions using `$request->url() === $except`, which did not include the query string. Three days later, [PR #22661](https://github.com/laravel/framework/pull/22661) (merged 5 January 2018) swapped that exact check to `$request->fullUrlIs($except)` so people could put wildcards in full-URL entries.
+
+Its examples and tests never used a query string, and `Request` had no wildcard helper for `$request->url()` without one. Maintenance mode and CORS copied the same line later, and the behavior stayed in place until December 2026.
+
+## Reproducing the bypass on 13.48.0
+
+I installed `laravel/framework` 13.48.0 and 13.49.0 side by side on PHP 8.4.23 and ran the same request matrix against `PreventRequestForgery`, `HandleCors` and `PreventRequestsDuringMaintenance`.
+
+| Middleware and config | Request | 13.48.0 | 13.49.0 |
+|---|---|---|---|
+| CSRF `except: ['*webhook*']` | `POST /account/delete` | 419 blocked | 419 blocked |
+| CSRF `except: ['*webhook*']` | `POST /account/delete?x=webhook` | **200 skipped** | 419 blocked |
+| CSRF `except: ['*webhook*']` | `POST /webhook/stripe?x=1` | 200 skipped | 200 skipped |
+| CORS `paths: ['*api*']` | `GET /account/settings` | no CORS header | no CORS header |
+| CORS `paths: ['*api*']` | `GET /account/settings?x=api` | **`Access-Control-Allow-Origin: *`** | no CORS header |
+| Maintenance `except: ['*health*']` | `GET /admin` | 503 blocked | 503 blocked |
+| Maintenance `except: ['*health*']` | `GET /admin?x=health` | **bypassed** | 503 blocked |
+
+Every unpatched bypass worked with a single unused query parameter. The route handler never needed to read `x`, and the attacker did not need to touch the path at all.
+
+## Why slash patterns were safe
+
+Not every wildcard pattern was vulnerable. Standard path prefixes like `api/*` or `stripe/*` have no leading wildcard, so they only matched via `$request->is()`, which inspects the path alone.
+
+Even leading-wildcard entries that include `/` or `:` (such as `*/webhook` or `https://example.com/hooks/*`) were safe. I tested `POST /account/delete?x=/webhook` against `except: ['*/webhook']` on 13.48.0. Laravel's `$request->fullUrl()` normalized the query string to `https://app.test/account/delete?x=%2Fwebhook`. Because `/` and `:` are percent-encoded inside the normalized query string, `*/webhook` did not match and the request stayed blocked with 419.
+
+The exposed patterns are the ones without `/` or `:` after a leading `*`: `*webhook*`, `*callback*`, `*api*`, `*health*`, `*sanctum*`.
+
+## What 12.78.0 and 13.49.0 changed
+
+PR #62939 adds a protected `urlMatchesPattern($request, $pattern)` helper to both `ExcludesPaths` and `HandleCors`:
+
+```php
+protected function urlMatchesPattern($request, $pattern)
+{
+    if (! str_contains($pattern, '?')) {
+        return Str::is($pattern, $request->url());
+    }
+
+    [$url, $query] = array_pad(explode('?', $request->fullUrl(), 2), 2, null);
+
+    if (is_null($query)) {
+        return Str::is($pattern, $url);
+    }
+
+    $parameters = explode('&', $query);
+
+    foreach (array_keys($parameters) as $offset) {
+        if (Str::is($pattern, $url.'?'.implode('&', array_slice($parameters, $offset)))) {
+            return true;
+        }
+    }
+
+    return false;
+}
+```
+
+If your pattern does not contain `?`, Laravel matches it against `$request->url()`, which stops before the query string. Full-URL wildcards like `https://*.example.com/hooks/*` still work, and `?x=webhook` can no longer sneak past them.
+
+If your pattern does contain `?`, Laravel splits the normalized query string on `&` and tests each parameter offset. In my lab on 13.49.0, `*?webhook=*` matched both `/foo?webhook=stripe` and `/foo?a=1&webhook=stripe&z=2`, while rejecting `/foo?xwebhook=1` and `/foo?a=webhook%3D1`.
+
+<Figure
+  src="/blog/laravel-except-cors-wildcard-query-bypass/inline-2.webp"
+  alt="Comic pop-art illustration of a confident blue guard robot standing at a giant glowing question mark barrier separating /api/v1/ on the left from ?x=webhook&user=1 on the right while blocking a frustrated yellow robot holding a ?x=webhook card, under the words PATH ONLY!"
+  caption="In 12.78.0 and 13.49.0, patterns without a question mark match only $request->url(), stopping before the query string."
+/>
+
+## The upgrade catch for query-string patterns
+
+There is one breaking edge case to check before you deploy 12.78.0 or 13.49.0.
+
+If an old exclusion relied on matching a query parameter without writing `?` in the pattern, it will stop matching after the update. In my lab, `except: ['*token=abc*']` skipped CSRF on `/foo?token=abc` in 13.48.0, then returned 419 in 13.49.0. Writing the `?` explicitly as `*?token=abc*` restored the match on 13.49.0.
+
+## What I would check this week
+
+1. Update `laravel/framework` to 12.78.0 or 13.49.0. Do not wait for `composer audit` to flag it.
+2. Search your middleware and CORS config for leading wildcards: `rg -n "validateCsrfTokens|preventRequestsDuringMaintenance|except|paths" bootstrap/app.php config/cors.php app/Http/Middleware`.
+3. Replace loose substring patterns like `*webhook*` or `*api*` with anchored path prefixes such as `webhooks/*` or `api/*`. Anchored paths do not need a leading `*` at all.
+4. If you intentionally match a query parameter in an `except` or `cors.paths` entry, make sure the pattern includes `?` (for example `*?token=abc*`), then add a test proving `?x=webhook` on a protected route still returns 419.
+
+## Takeaways
+
+<Takeaway>
+- Before Laravel 12.78.0 and 13.49.0, `ExcludesPaths` and `HandleCors` matched patterns with `$request->fullUrlIs()`, so leading wildcards without `/` or `:` (like `*webhook*`, `*api*` or `*health*`) matched any route when a client added a matching query parameter.
+- PR #62939 shipped without a security advisory, so `composer audit` passes on 13.48.0 even when the app is exposed.
+- Update to 12.78.0 or 13.49.0, replace `*foo*` patterns with anchored path prefixes, and add `?` to any pattern that intentionally matches a query parameter.
+</Takeaway>
+
+How many `*something*` entries are sitting in your CSRF `except` list, maintenance `except` list or `config/cors.php` right now?
