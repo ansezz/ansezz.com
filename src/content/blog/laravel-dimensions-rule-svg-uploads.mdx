@@ -1,0 +1,126 @@
+---
+title: "How the dimensions rule accepted SVG uploads in Laravel"
+description: "Before Laravel 12.75.0 and 13.45.0, the dimensions rule passed any SVG upload, even one with a script. See how PRs #62715 and #62716 made SVG an explicit opt-in."
+publishDate: 2026-12-26
+category: laravel
+tags: [laravel, security, production]
+featured: false
+draft: false
+heroImage:
+  url: "/blog/laravel-dimensions-rule-svg-uploads/hero-4a01367e.webp"
+  alt: "Comic pop-art scene of a sneaky yellow robot holding a logo.svg sign, a surprised blue guard robot holding a clipboard reading dimensions OK, and another yellow robot stepping out of an open vault with a green check mark, under the words SVG SLIPS IN!"
+---
+
+I uploaded an SVG file containing `<script>alert(document.domain)</script>` to a field validated only with `dimensions:max_width=1000`. On Laravel 13.44.1 the validator said yes. On 13.45.0 the same file failed with the `dimensions` error. Nothing about the file changed. What changed is that `dimensions` no longer treats SVG as an automatic pass.
+
+{/* prettier-ignore */}
+<Summary>
+- Since Laravel 5.6 ([PR #21390](https://github.com/laravel/framework/pull/21390)), `validateDimensions()` returned `true` for any file detected as `image/svg+xml` or `image/svg`, before checking a single constraint.
+- The docs show `dimensions` used on its own, so a field like `'avatar' => 'dimensions:max_width=1000'` accepted any SVG. If that file is later served inline from your domain, a script inside it runs in your origin ([PR #62716](https://github.com/laravel/framework/pull/62716)).
+- Laravel 12.75.0 and 13.45.0 ([PR #62715](https://github.com/laravel/framework/pull/62715) and [#62716](https://github.com/laravel/framework/pull/62716)) pass an SVG only when the same attribute explicitly allows SVG with `image:allow_svg`, `mimes` containing `svg`, or `mimetypes` containing `image/svg+xml` or `image/svg`.
+</Summary>
+
+Validation rules feel safe when they sit next to each other. You add `dimensions` to an avatar field, see that it rejects a 4000 pixel wide photo, and assume it only lets images through. For nine years, SVG was the exception hiding inside that assumption.
+
+## Why dimensions waved every SVG through
+
+SVG files have no fixed pixel size. They scale, and `getimagesize()` does not read them the way it reads a PNG or JPEG. In September 2017, PR #21390 made `validateDimensions()` skip them with a short rationale: "SVG dimensions are pretty irrelevant, so they should simply pass."
+
+The implementation checked the detected MIME type first:
+
+```php
+if ($this->isValidFileInstance($value) && in_array($value->getMimeType(), ['image/svg+xml', 'image/svg'])) {
+    return true;
+}
+```
+
+That early `return true` did not care which other rules were on the field, or whether there were any. The `image` rule, by contrast, leaves SVG out by default, and the docs warn why: "By default, the image rule does not allow SVG files due to the possibility of XSS vulnerabilities." So `image` protected you, but `dimensions` quietly undid that protection when it was the only rule on the field.
+
+<Figure
+  src="/blog/laravel-dimensions-rule-svg-uploads/inline-1.webp"
+  alt="Comic pop-art split panel with a blue guard robot inspecting a PNG photo through a magnifying glass labelled SIZE CHECKED on the left, and a smug yellow robot stamping PASS on an SVG card labelled NO SIZE CHECK on the right, under the words ALWAYS PASS!"
+  caption="Raster images went through the size checks, while any SVG returned true before a single constraint was read."
+/>
+
+## What I tested on 12.74.0, 12.75.0, 13.44.1, 13.45.0 and 13.49.0
+
+I installed `laravel/framework` 12.74.0, 12.75.0, 13.44.1, 13.45.0 and 13.49.0 side by side on PHP 8.4.23 and ran the validator against the same SVG with a script element. Laravel detected it as `image/svg+xml`. The two releases before the fix behaved the same, and so did all three releases after it.
+
+| Rules on `avatar` | 12.74.0 / 13.44.1 | 12.75.0 / 13.45.0 / 13.49.0 |
+|---|---|---|
+| `dimensions:max_width=1000` | **PASS** | FAIL (`dimensions`) |
+| `image\|dimensions:max_width=1000` | FAIL (`image`) | FAIL (`image`, `dimensions`) |
+| `mimes:png,jpg\|dimensions:max_width=1000` | FAIL (`mimes`) | FAIL (`mimes`, `dimensions`) |
+| `mimetypes:image/*\|dimensions:max_width=1000` | **PASS** | FAIL (`dimensions`) |
+| `image:allow_svg\|dimensions:max_width=1000` | PASS | PASS |
+| `mimes:png,svg\|dimensions:max_width=1000` | PASS | PASS |
+| `mimetypes:image/svg+xml\|dimensions:max_width=1000` | PASS | PASS |
+| `dimensions:max_width=1000\|mimetypes:image/svg+xml` | PASS | PASS |
+| `File::image()->dimensions(...maxWidth(1000))` | FAIL (`image`) | FAIL (`image`, `dimensions`) |
+| `File::image(allowSvg: true)->dimensions(...)` | PASS | PASS |
+| `File::types(['svg'])->rules(dimensions...)` | PASS | PASS |
+| `extensions:svg\|dimensions:max_width=1000` | **PASS** | FAIL (`dimensions`) |
+
+Two rows matter most. `dimensions` on its own passed the SVG before the fix. And `mimetypes:image/*` passed it too, because `image/svg+xml` matches `image/*`, yet that rule never says you meant to accept SVG.
+
+Renaming did not help an attacker or a defender. I uploaded the same SVG as `logo.png`, and Laravel still detected `image/svg+xml` from the file contents, so `dimensions` alone passed it on 13.44.1 and rejected it on 13.45.0.
+
+## Why an accepted SVG can become stored XSS
+
+An SVG is XML, and it can carry `<script>`, event attributes like `onload`, and links. Whether that script runs depends on how you serve the file.
+
+I saved the test SVG into a folder and served it with PHP's built-in server, then opened it in headless Chrome 157. Served as `logo.svg`, the response came back as `Content-Type: image/svg+xml`, Chrome rendered it as a document, and the script ran and changed the page title. When I saved the same bytes as `probe.png`, the server sent `Content-Type: image/png` and Chrome showed it as an image instead.
+
+So the risk is real when uploads keep their `.svg` name, or any name the server maps to `image/svg+xml`, and are served inline from your own domain, for example from the `public` disk. A script running there runs with your origin's cookies and storage. PR #62716 describes exactly this path.
+
+## What changed in 12.75.0 and 13.45.0
+
+On 1 December 2026, Laravel merged PR #62715 for 12.x and PR #62716 for 13.x. The early `return true` became a lookup:
+
+```php
+if (in_array($value->getMimeType(), ['image/svg+xml', 'image/svg'])) {
+    return $this->allowsSvgForDimensions($attribute);
+}
+```
+
+`allowsSvgForDimensions()` looks at the other rules on the same attribute and returns `true` only if one of them explicitly allows SVG:
+
+- `image:allow_svg`, including `File::image(allowSvg: true)`
+- `mimes` containing `svg`, including `File::types(['svg'])`
+- `mimetypes` containing `image/svg+xml` or `image/svg`
+
+Rule order does not matter. In my run, `dimensions:max_width=1000|mimetypes:image/svg+xml` passed on 13.45.0 just like the reverse order. Wildcard attributes work too: `avatars.*` with `image:allow_svg` and `dimensions` still accepted the SVG.
+
+<Figure
+  src="/blog/laravel-dimensions-rule-svg-uploads/inline-2.webp"
+  alt="Comic pop-art scene of a stern blue guard robot blocking a turnstile with a raised hand while a sad yellow robot holds an SVG card, with a sign listing image:allow_svg and mimes:svg and a green PNG card passing through, under the words OPT IN ONLY!"
+  caption="From 12.75.0 and 13.45.0, an SVG passes dimensions only when a sibling rule on the same attribute explicitly allows SVG."
+/>
+
+## Upgrade notes if you accept SVG on purpose
+
+This is a behavior change, and PR #62716 says so directly. SVG uploads validated with `dimensions` alone, or with `dimensions` plus a rule that does not explicitly allow SVG, are now rejected.
+
+- **`mimetypes:image/*` is not an opt-in.** It matched SVG before, but it does not name SVG, so those uploads now fail `dimensions`.
+- **`extensions:svg` is not an opt-in either.** It passed on 13.44.1 and failed on 13.45.0 in my run. If you rely on it, add `mimes:svg` or `image:allow_svg`.
+- **Allowed SVGs still skip the size constraints.** A 5000 by 5000 SVG with `image:allow_svg|dimensions:max_width=100,max_height=100` passed on every version I tested. Opting in means accepting SVG, not limiting its size.
+- **Raster images are unchanged.** A 64 by 65 PNG passed `dimensions:max_width=1000`, and a 2000 by 100 PNG failed it, on every version.
+
+## What to check in your Laravel apps this week
+
+1. Update `laravel/framework` to at least 12.75.0 or 13.45.0, or the latest 12.78.0 or 13.49.0.
+2. Find every `dimensions` rule: `rg -n "dimensions" app/`.
+3. For each one, check whether SVG is meant to be accepted. If not, add `image` or `mimes:png,jpg,webp` so the file type is explicit.
+4. If SVG is intended, opt in with `image:allow_svg` or `mimes:...,svg`, and sanitize SVG uploads or serve them from a separate domain or as a download.
+5. Add a feature test that uploads an SVG with a script element to each image field and asserts it is rejected unless you opted in.
+
+## Takeaways
+
+<Takeaway>
+- Before Laravel 12.75.0 and 13.45.0, `dimensions` returned `true` for any SVG, so a field validated with `dimensions` alone accepted SVG files carrying scripts.
+- From 12.75.0 and 13.45.0, an SVG passes `dimensions` only if the same attribute has `image:allow_svg`, `mimes` with `svg`, or `mimetypes` with `image/svg+xml` or `image/svg`.
+- `mimetypes:image/*` and `extensions:svg` do not count as opt-ins, and allowed SVGs are still not checked against the size constraints.
+- Accepting SVG safely also depends on how you store and serve it: an `.svg` served inline as `image/svg+xml` can run script in your origin.
+</Takeaway>
+
+Which of your upload fields rely on `dimensions` alone, and would an SVG uploaded there be served back inline from your own domain?
