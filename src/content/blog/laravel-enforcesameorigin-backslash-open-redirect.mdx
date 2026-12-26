@@ -1,0 +1,119 @@
+---
+title: "How a backslash bypassed enforceSameOrigin() in Laravel"
+description: "Before Laravel 12.76.0 and 13.46.0, https://evil.com\\@app.test bypassed enforceSameOrigin(). See how GHSA-fm9p-5jp3-v552 fixed it by rebuilding Location."
+publishDate: 2026-12-26
+category: laravel
+tags: [laravel, security, production]
+featured: false
+draft: false
+heroImage:
+  url: "/blog/laravel-enforcesameorigin-backslash-open-redirect/hero-2abe7f1f.webp"
+  alt: "Comic pop-art scene of a mischievous yellow robot holding up a sign reading evil.com\\@app.test next to a startled blue guard robot pointing toward a glowing EVIL.COM portal, under the words SLASH BYPASS!"
+---
+
+I passed `https://evil.com\@app.test` into `RedirectResponse::enforceSameOrigin('/home')` on a Laravel 13.44.1 request for `https://app.test/login`. Laravel checked the host, got `app.test`, and returned `Location: https://evil.com\@app.test` unchanged. Feed that exact header to any modern browser, and it sends the user straight to `https://evil.com/@app.test`.
+
+{/* prettier-ignore */}
+<Summary>
+- Before Laravel 12.75.0 and 13.45.0, `Illuminate\Support\Uri` parsed URLs strictly under RFC 3986 while browsers follow the WHATWG URL Standard, which treats `\` as `/` in `http`, `https`, `ws`, `wss` and `ftp` URLs.
+- Because `enforceSameOrigin()` validated the parsed host and then emitted the original raw target string in `Location`, `https://evil.com\@app.test` passed the same-origin check and redirected browsers to `evil.com` ([GHSA-fm9p-5jp3-v552](https://github.com/laravel/framework/security/advisories/GHSA-fm9p-5jp3-v552)).
+- Laravel closed the parser gap in two steps: [PR #62717](https://github.com/laravel/framework/pull/62717) / [#62718](https://github.com/laravel/framework/pull/62718) (12.75.0 and 13.45.0) hardened backslash handling, and [PR #62802](https://github.com/laravel/framework/pull/62802) (12.76.0 and 13.46.0) stopped sending the raw string altogether, rebuilding `Location` from parsed components with the request's host and no userinfo.
+</Summary>
+
+Open redirect checks fail in the same quiet way across almost every web stack: the server validates a URL with one parser, then hands the unparsed string to a browser running a different parser. Laravel's December 2026 fixes show both how that mismatch works and the exact pattern that eliminates the whole class of bug.
+
+## Why two URL standards disagreed on one character
+
+When you call `Uri::of($url)` in Laravel, it delegates parsing to `league/uri`, which follows RFC 3986. Under RFC 3986, a backslash is not a path delimiter. In `https://evil.com\@app.test`, `league/uri` sees everything before `@` as the userinfo component (`evil.com%5C`) and everything after `@` as the host (`app.test`).
+
+Browsers do not use RFC 3986 for `http`, `https`, `ws`, `wss` or `ftp`. They implement the WHATWG URL Standard, which normalizes backslashes in the authority of those special schemes into forward slashes before splitting host and path. So to Chrome, Firefox and Safari, `https://evil.com\@app.test` means host `evil.com` and path `/@app.test`.
+
+Before December 2026, `enforceSameOrigin()` compared `$target->host()` against `$current->host()`. Both returned `app.test`, so Laravel approved the redirect and sent the untouched `$this->targetUrl` in the `Location` header. One character turned a same-origin guard into an open redirect.
+
+<Figure
+  src="/blog/laravel-enforcesameorigin-backslash-open-redirect/inline-1.webp"
+  alt="Comic pop-art split panel comparing a blue RFC 3986 inspector robot stamping HOST: app.test on the left with a yellow browser robot pointing to a red HOST: evil.com starburst on the right, under the words TWO PARSERS!"
+  caption="RFC 3986 treated evil.com\ as userinfo before @app.test, while browsers treat the backslash as a slash that ends the host at evil.com."
+/>
+
+## Reproducing the bypass across 13.44.1, 13.45.0 and 13.46.0
+
+I installed `laravel/framework` 13.44.1, 13.45.0 and 13.46.0 side by side on PHP 8.4.23 and tested `Uri::of()` and `RedirectResponse::enforceSameOrigin('/home')` against a request for `https://app.test/login`.
+
+| Target URL | Browser host (WHATWG) | 13.44.1 `Location` | 13.45.0 `Location` | 13.46.0 `Location` |
+|---|---|---|---|---|
+| `https://evil.com\@app.test` | `evil.com` | **`https://evil.com\@app.test`** | `/home` | `/home` |
+| `https:\\evil.com` | `evil.com` | throws `SyntaxError` | `/home` | `/home` |
+| `https://evil.com\t@app.test` | `app.test` | throws `SyntaxError` | `/home` | `/home` |
+| `https://evil.com%5C@app.test/foo` | `app.test` | unchanged | unchanged | `https://app.test/foo` |
+| `https://user:pass@app.test/dashboard` | `app.test` | unchanged | unchanged | `https://app.test/dashboard` |
+| `https://APP.TEST/settings` | `app.test` | unchanged | unchanged | `https://app.test/settings` |
+| `https://app.test/café` | `app.test` | unchanged | unchanged | `https://app.test/caf%C3%A9` |
+
+Look closely at the 13.44.1 column. Two things went wrong at once:
+
+- `https://evil.com\@app.test` passed `enforceSameOrigin()` and leaked straight into `Location`.
+- Malformed inputs like `https:\\evil.com` or a tab inside the URL threw an uncaught `League\Uri\Exceptions\SyntaxError` instead of falling back to `/home`, which meant an attacker could trigger 500 errors on any login or callback route using `enforceSameOrigin()`.
+
+## Step one: aligning backslashes in 12.75.0 and 13.45.0
+
+On 1 December 2026, Laravel shipped [PR #62717](https://github.com/laravel/framework/pull/62717) (12.75.0) and [PR #62718](https://github.com/laravel/framework/pull/62718) (13.45.0). That first pass fixed two layers:
+
+1. In `Illuminate\Support\Uri`, `normalizeAuthorityBackslashes()` rewrites authority-delimiting backslashes to forward slashes for special schemes (`http`, `https`, `ws`, `wss`, `ftp`) before handing the string to `league/uri`. On 13.45.0, `Uri::of('https://evil.com\@app.test')->host()` returns `evil.com`, and `Uri::of('https:\\evil.com')->host()` also returns `evil.com` instead of throwing.
+2. In `RedirectResponse::enforceSameOrigin()`, Laravel rejects any target containing a backslash, ASCII control character or whitespace (`/[\\\x00-\x20\x7F]/`) and wraps `Uri::of()` in a `try/catch (InvalidArgumentException)` so unparseable targets fall back safely instead of crashing with a 500.
+
+That closed the literal backslash bypass, yet `composer audit` on 13.45.0 still flags `GHSA-fm9p-5jp3-v552`. The advisory marks versions below 12.76.0 and 13.46.0 as vulnerable because fixing one character mismatch still left the deeper design flaw intact: `enforceSameOrigin()` was still sending the raw untrusted input string in `Location`.
+
+## Step two: rebuilding Location from parsed parts in 12.76.0 and 13.46.0
+
+One week later, on 8 December 2026, Laravel shipped [PR #62802](https://github.com/laravel/framework/pull/62802) in 12.76.0 and 13.46.0. Instead of returning `$this` with the original string, `enforceSameOrigin()` now rebuilds the target URL from its parsed components:
+
+```php
+if ($target->host() !== $current->host() ||
+    ($validateScheme && $target->scheme() !== $current->scheme()) ||
+    ($validatePort && $target->port() !== $current->port())) {
+    return $this->setTargetUrl($fallback);
+}
+
+return $this->setTargetUrl(
+    (string) $target->withUser(null)->withHost($current->host())
+);
+```
+
+Three details in those three lines do the real security work:
+
+- **The host comes from the current request, not the untrusted target.** Even if a future parser quirk slips past the host comparison, the serialized `Location` header can only contain `$current->host()`.
+- **Userinfo (`user:pass@`) is stripped completely.** RFC 9110 section 4.2.4 deprecates userinfo in `http` and `https` URIs and states that a sender must not generate it in a target URI or field value such as `Location`. It is also the exact syntax (`trusted@target`) where phishing tricks and parser differentials hide.
+- **The output is canonicalized.** Uppercase hosts are lowercased, percent-encoded backslashes in userinfo disappear, and non-ASCII path characters are properly encoded before the browser sees them.
+
+<Figure
+  src="/blog/laravel-enforcesameorigin-backslash-open-redirect/inline-2.webp"
+  alt="Comic pop-art illustration of a blue guard robot at a yellow workbench snapping together glowing cyan blocks labelled https://, app.test, and /dashboard while tossing a cracked red user:pass@ badge into a trash bin, under the words REBUILD IT!"
+  caption="In 12.76.0 and 13.46.0, enforceSameOrigin() drops userinfo and rebuilds Location from the parsed target using the current request's host."
+/>
+
+## Two edge cases to watch after upgrading
+
+Upgrading to 12.76.0 or 13.46.0 is mostly drop-in, with two behaviors worth knowing before you deploy:
+
+- **Embedded Basic auth credentials in same-origin redirects are stripped.** If an old flow redirects to `https://user:pass@app.test/dashboard` to trigger HTTP Basic auth, `enforceSameOrigin()` now rewrites it to `https://app.test/dashboard`. Users who are already authenticated keep sending their `Authorization` header as usual.
+- **Do not disable `validateScheme` lightly.** PR #62802 notes that passing `validateScheme: false` allows non-HTTP schemes if their host matches. Keep `validateScheme: true` (the default) unless you explicitly validate the scheme yourself.
+
+Also remember that `enforceSameOrigin()` expects an absolute URL. Passing a relative path like `/dashboard` into `new RedirectResponse('/dashboard')` and calling `enforceSameOrigin('/home')` falls back to `/home` because a relative URL has a `null` host. If your `?next=` parameter accepts relative paths, resolve or restrict them to path-only values starting with a single `/` before redirecting.
+
+## What to check in your Laravel apps this week
+
+1. Update `laravel/framework` to at least `12.76.0` or `13.46.0` (or the latest `12.78.0` / `13.49.0`), then run `composer audit` to confirm `GHSA-fm9p-5jp3-v552` is gone.
+2. Search your codebase for custom redirect guards: `rg -n "enforceSameOrigin|Uri::of|parse_url|redirect\(\)->to" app/`.
+3. Anywhere you validate a URL with `Uri::of()` or `parse_url()` and then forward the original raw string to a redirect, webhook or HTTP client, switch to the PR #62802 pattern: parse, verify, and emit the rebuilt URL instead of the raw input.
+4. Add a feature test on your login and OAuth callback redirects asserting that `https://evil.com\@your-domain.test` and `https://evil.com%5C@your-domain.test/foo` never leave your host or carry userinfo in `Location`.
+
+## Takeaways
+
+<Takeaway>
+- Before Laravel 12.75.0 and 13.45.0, `Uri::of('https://evil.com\@app.test')->host()` returned `app.test` under RFC 3986 while browsers navigated to `evil.com` under WHATWG, bypassing `RedirectResponse::enforceSameOrigin()`.
+- Updating to 12.75.0 / 13.45.0 is not enough to clear `GHSA-fm9p-5jp3-v552`; you need 12.76.0 or 13.46.0 (PR #62802), which strips userinfo and rebuilds `Location` from parsed components using the current request's host.
+- Never validate a URL with a parser and then forward the original untrusted string; always serialize the validated components you actually checked.
+</Takeaway>
+
+Where in your codebase are you still validating a user-supplied URL with `Uri::of()` or `parse_url()` and forwarding the raw string unchanged?
