@@ -1,0 +1,127 @@
+---
+title: "How a 7 KB JSON key crashed Laravel validation"
+description: "Before Laravel 12.76.0 and 13.46.0, placeholders inside wildcard array keys were re-expanded during error formatting. See how GHSA-95r9-r7qm-3h5q hit 161 MB from 7 KB."
+publishDate: 2026-12-27
+category: laravel
+tags: [laravel, security, production]
+featured: false
+draft: false
+heroImage:
+  url: "/blog/laravel-validation-placeholder-memory-exhaustion/hero-87137b9c.webp"
+  alt: "Comic pop-art scene of a sneaky yellow robot feeding a glowing 7 KB card into a blue validator box, an explosion of :Attribute and :input cards bursting from the center, and a panicked blue guard robot holding a smoking 128 MB gauge, under the words 7 KB TO OOM!"
+---
+
+I sent a 7,225 byte JSON payload to the most ordinary Laravel rule you can write: `['items.*.qty' => 'integer']`. On Laravel 13.45.0 with PHP's default 128 MB memory limit, the validator did not return a 422 response. It died with a fatal error while trying to allocate 161.2 MB for a single validation error string. On 13.46.0 the exact same payload finished in under a millisecond with a 3,240 byte message and 4 MB peak memory.
+
+{/* prettier-ignore */}
+<Summary>
+- Under [GHSA-95r9-r7qm-3h5q](https://github.com/laravel/framework/security/advisories/GHSA-95r9-r7qm-3h5q), Laravel built validation error messages in sequential passes, so placeholders like `:ATTRIBUTE`, `:Attribute`, `:input`, or `:max` placed inside a client-supplied wildcard array key were expanded again.
+- A 7.2 KB JSON body with a crafted key under `items.*.qty` tried to allocate 161.2 MB on Laravel 12.75.0 and 13.45.0, hitting PHP's 128 MB memory limit with no authentication required.
+- Laravel 12.76.0 and 13.46.0 ([PR #62762](https://github.com/laravel/framework/pull/62762) and [PR #62763](https://github.com/laravel/framework/pull/62763)) switch placeholder replacement to single-pass `strtr()` and guard `:attribute` and `:input` with per-call random nonce tokens until the final pass.
+</Summary>
+
+Validation is supposed to be your cheap first wall against bad input. You put `items.*.qty => 'integer'` on a cart, bulk update, or checkout endpoint so malformed requests bounce with a 422 before they ever touch your database. Before Laravel 12.76.0 and 13.46.0, rejecting a bad request could itself take down your PHP worker.
+
+## Why sequential str_replace turned a key into a bomb
+
+When a wildcard rule like `items.*.qty` fails, Laravel builds the attribute name from the actual array key in the request. If the JSON object under `items` has key `abc`, the attribute name becomes `items.abc.qty`. You control the rule, but the client controls the key.
+
+To turn the translation template `The :attribute field must be an integer.` into a readable message, `FormatsMessages::replaceAttributePlaceholder()` previously called PHP's `str_replace()` with three search strings in one array:
+
+```php
+return str_replace(
+    [':attribute', ':ATTRIBUTE', ':Attribute'],
+    [$value, Str::upper($value), Str::ucfirst($value)],
+    $message
+);
+```
+
+PHP's `str_replace()` does not replace array entries in parallel. It walks the search list from left to right and feeds the output of each step into the next one.
+
+Watch what happens when the client sends an array key made of 100 copies of `:ATTRIBUTE`. Step one replaces `:attribute` in the template with `items.:ATTRIBUTE:ATTRIBUTE...qty`. Step two scans that updated string for `:ATTRIBUTE` and replaces every one of those 100 occurrences with the full uppercase attribute name. One 1,026 byte JSON payload turns into a 101,040 byte error message. That is quadratic growth from a single line of PHP.
+
+<Figure
+  src="/blog/laravel-validation-placeholder-memory-exhaustion/inline-1.webp"
+  alt="Comic pop-art two-panel scene with PASS 1 on the left showing a blue guard robot pulling a lever while feeding a :Attribute :input card into a press, and PASS 2 & 3 on the right showing a yellow robot engulfed in an explosion of paper sheets labelled 10 MB!, under the words RE-SCAN LOOP!"
+  caption="Each sequential replacement pass scanned text inserted by the previous pass, multiplying placeholders tucked inside the array key."
+/>
+
+## How :input amplified the burst even when unused
+
+The default English message for `integer` is `The :attribute field must be an integer.`. It does not contain `:input` anywhere. You might assume `replaceInputPlaceholder()` was a no-op on that rule.
+
+It was not. In `FormatsMessages::makeReplacements()`, `replaceInputPlaceholder()` ran right after `replaceAttributePlaceholder()`, checking `str_contains($message, ':input')` against the string that already contained the client's array key.
+
+Now combine two placeholders inside one array key: 100 copies of `:Attribute` followed by 100 copies of `:input`, paired with a 1,000 byte invalid string for `qty`.
+
+1. Step one replaces `:attribute` with the key. The message now holds 100 copies of `:Attribute` and 100 copies of `:input`.
+2. Step two scans for `:ATTRIBUTE` and finds none.
+3. Step three scans for `:Attribute`. Because `Str::ucfirst()` keeps `:input` lowercase, each of the 100 `:Attribute` tokens expands into a copy containing another 100 `:input` tokens. The string now contains over 10,000 copies of `:input`.
+4. `replaceInputPlaceholder()` sees `:input` in the expanded message and replaces all 10,000+ occurrences with the 1,000 byte `qty` value.
+
+A 2,625 byte JSON payload inflates into a 10.2 MB error message. Double the counts to 200 copies each with a 4,000 byte `qty` value (7,225 bytes of JSON total) and `replaceInputPlaceholder()` on line 493 of `FormatsMessages.php` tries to allocate 161.2 MB in one call. Under PHP's default 128 MB `memory_limit`, the worker crashes immediately.
+
+The same pass-ordering issue also leaked into rule-specific placeholders. On `items.*.qty => 'max:4'`, sending key `:max` with value `'abcde'` produced `The items.4.qty field must not be greater than 4 characters.` because `replaceMax()` ran after the key had been spliced in.
+
+## What I measured on 12.75.0, 12.76.0, 13.45.0 and 13.46.0
+
+I installed `laravel/framework` 12.75.0, 12.76.0, 13.45.0, and 13.46.0 side by side on PHP 8.4.23 and ran the same four cases against `Illuminate\Validation\Validator` with standard English validation messages. Both unpatched releases behaved identically, and both patched releases stopped the amplification completely.
+
+| Test case | JSON size | 12.75.0 & 13.45.0 | 12.76.0 & 13.46.0 |
+| --- | --- | --- | --- |
+| 100x `:ATTRIBUTE` key | 1,026 B | 101,040 B message | 1,040 B message |
+| 100x `:Attribute` + 100x `:input` + 1 KB value | 2,625 B | 10,201,040 B message (23.46 MB peak, ~32 ms) | 1,640 B message (4 MB peak, 0.16 ms) |
+| 200x `:Attribute` + 200x `:input` + 4 KB value (128 MB limit) | 7,225 B | Fatal OOM (tried to allocate 161.2 MB) | 3,240 B message (4 MB peak) |
+| Key `:max` on `max:4` | 33 B | `The items.4.qty field...` | `The items.:max.qty field...` |
+
+Notice that none of these payloads are large enough to trip a reverse proxy body limit, a web application firewall rule, or PHP's `post_max_size`. A 7 KB JSON body looks completely normal at the network edge.
+
+## How PRs #62762 and #62763 stopped the re-scan
+
+The fix in PR #62762 (13.x) and PR #62763 (12.x) closes both halves of the bug cleanly:
+
+1. **Single-pass maps with `strtr()`.** `replaceAttributePlaceholder()` and the multi-placeholder methods in `ReplacesAttributes` (`replaceMissingUnless`, `replaceMissingWith`, `replaceIn`, `replacePresentWith`, `replacePresentWithAll`, `replaceRequiredUnless`, `replaceProhibits`, and `replaceWhileKeepingCase`) now use `strtr($message, $map)` instead of `str_replace($keys, $values, $message)`. Unlike `str_replace()`, `strtr()` with an associative array performs a single pass and never rescans replacement text.
+2. **Nonce-protected deferred substitution.** In `FormatsMessages::makeReplacements()`, Laravel checks for `:attribute`, `:ATTRIBUTE`, `:Attribute`, and (only if present in the original template) `:input`, replaces those template slots with null-byte tokens containing a per-call `random_int(100000000, PHP_INT_MAX)`, runs the index, position, and built-in rule replacers, and swaps the real attribute and input values in during one final `strtr()` call at the end.
+
+Because the client's array key is never present in `$message` while `:input`, `:max`, `:other`, or `:position` are being substituted, placeholder tokens hidden inside that key are left untouched as plain text.
+
+<Figure
+  src="/blog/laravel-validation-placeholder-memory-exhaustion/inline-2.webp"
+  alt="Comic pop-art scene of a calm blue guard robot holding a cyan STRTR shield and a golden NONCE tag while yellow :input and :max cards bounce off and a single sheet with a green check mark lands in a tray labelled ONE PASS, under the words SINGLE PASS!"
+  caption="PRs #62762 and #62763 replace template placeholders with per-call nonce tokens first, run rule replacers, then substitute attribute and input values in one strtr() pass."
+/>
+
+## One edge case that still depends on your code
+
+While reading the PR #62762 diff, one branch stood out:
+
+```php
+if (isset($this->replacers[Str::snake($rule)])) {
+    return $this->callReplacer(strtr($message, $values), $attribute, Str::snake($rule), $parameters, $this);
+} elseif (method_exists($this, $replacer = "replace{$rule}")) {
+    $message = $this->$replacer($message, $attribute, $rule, $parameters);
+}
+```
+
+Built-in rule replacers run while the nonce tokens are still protecting `:attribute` and `:input`. Custom replacers registered with `Validator::replacer()` receive `strtr($message, $values)`, which already has the attribute name and input value expanded.
+
+I verified this in the lab on both 12.76.0 and 13.46.0 using a custom rule `custom_cap:10` whose replacer ran `str_replace(':limit', $parameters[0], $message)`. Submitting key `:limit` produced `The items.10.qty field exceeds 10.` on every version, patched or not. For a short static parameter like `10` that is harmless, but if a custom replacer substitutes a large string or runs a multi-key `str_replace()` on a wildcard field, it can still touch text inside the array key. Keep custom replacers single-pass with `strtr()` and avoid substituting large values into `$message`.
+
+## What to check in your Laravel apps this week
+
+1. Upgrade `laravel/framework` to at least 12.76.0 or 13.46.0 (or the latest 12.78.0 / 13.49.0 releases).
+2. Audit your public and authenticated API endpoints for wildcard rules over client-keyed objects, such as `items.*.qty` or `filters.*`: `rg -n "\.\*" app/Http/Requests app/Http/Controllers`.
+3. Where an array is meant to be a sequential list rather than a keyed map, add the `list` rule on the parent field (`'items' => ['required', 'array', 'list']`) so arbitrary string keys are rejected before nested rules run.
+4. Search for custom `Validator::replacer(` callbacks (`rg -n "replacer\(" app/`) and replace any array-based `str_replace()` calls with `strtr()`.
+5. Add a feature test that posts a wildcard array key containing `:Attribute:input:max` to a failing endpoint and asserts the returned validation error contains the literal key without expanding it.
+
+## Takeaways
+
+<Takeaway>
+- Before Laravel 12.76.0 and 13.46.0 (GHSA-95r9-r7qm-3h5q), sequential `str_replace()` calls in `FormatsMessages` re-scanned placeholders inside client-supplied wildcard array keys.
+- Combining `:Attribute` and `:input` inside one array key turned a 7,225 byte JSON request into a 161.2 MB allocation that crashed PHP's 128 MB worker, even when the rule's error message never used `:input`.
+- PRs #62762 and #62763 switch multi-placeholder helpers to single-pass `strtr()` and shield `:attribute` and `:input` behind random nonce tokens until all built-in rule replacers finish.
+- Custom `Validator::replacer()` callbacks still receive the message after `:attribute` is expanded, so keep them single-pass and validate parent arrays with `list` when string keys are not expected.
+</Takeaway>
+
+Which of your API endpoints validate wildcard arrays where the client controls the object keys, and do any of them expect a plain `list` instead?
