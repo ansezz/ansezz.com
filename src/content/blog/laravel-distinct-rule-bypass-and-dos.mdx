@@ -1,0 +1,165 @@
+---
+title: "Three ways Laravel's distinct rule failed before 13.45.0"
+description: "Before Laravel 12.75.0 and 13.45.0, the distinct rule skipped empty JSON keys, dropped invalid UTF-8 keys, and ran in quadratic time on null, false, and mixed inputs."
+publishDate: 2026-12-27
+category: laravel
+tags: [laravel, security, production]
+featured: false
+draft: false
+heroImage:
+  url: "/blog/laravel-distinct-rule-bypass-and-dos/hero-9dd202ad.webp"
+  alt: "Comic pop-art scene of a sneaky yellow robot slipping two matching cyan cards past a startled blue guard robot holding a DISTINCT scanner beside a cracked %FF vault door, while three giant yellow cubes stamped NULL, FALSE, and [] jam a red O(N^2) gear wheel, under the words DISTINCT BROKEN!"
+---
+
+You put `distinct` on a wildcard array rule like `items.*.tags.*` or `coupons.*` to guarantee that duplicate values never reach your controller. Before Laravel 12.75.0 and 13.45.0, three separate bugs inside that single rule let duplicates slip right through or locked up PHP workers with quadratic CPU work.
+
+{/* prettier-ignore */}
+<Summary>
+- On 2 December 2026, Laravel published three advisories for the `distinct` validation rule, all patched in Laravel 12.75.0 and 13.45.0 via [PR #62666](https://github.com/laravel/framework/pull/62666), [PR #62667](https://github.com/laravel/framework/pull/62667), and [PR #62668](https://github.com/laravel/framework/pull/62668).
+- Under [GHSA-w89r-9vfr-qfrm](https://github.com/laravel/framework/security/advisories/GHSA-w89r-9vfr-qfrm) and [GHSA-c7rh-m4h3-jw44](https://github.com/laravel/framework/security/advisories/GHSA-c7rh-m4h3-jw44), a two-character regex bug in `extractDistinctValues()` silently excluded empty JSON object keys and invalid UTF-8 form keys from duplicate checks.
+- Under [GHSA-jrc9-gpx2-4p3r](https://github.com/laravel/framework/security/advisories/GHSA-jrc9-gpx2-4p3r), `null`, `false`, empty arrays, and non-strings under `distinct:ignore_case` fell into a wildcard comparison bucket and triggered quadratic time, turning a 120 KB JSON body into a 5.96 second stall on Laravel 12.74.0 (4.25 seconds on 13.44.1).
+</Summary>
+
+Validation rules fail loudly when you expect them to reject bad input. The dangerous failures are the quiet ones: a duplicate promo code that returns 200 OK instead of 422, or a normal-sized array that pins a PHP-FPM worker at 100% CPU until the request times out. All three bugs lived in `ValidatesAttributes` and `Validator`, and you can reproduce every one of them in a few lines of PHP.
+
+## Bypass 1: empty JSON keys on nested wildcards
+
+Start with [GHSA-w89r-9vfr-qfrm](https://github.com/laravel/framework/security/advisories/GHSA-w89r-9vfr-qfrm). Suppose your API validates nested tags across items:
+
+```php
+$validator = Validator::make($payload, [
+    'items.*.tags.*' => ['distinct'],
+]);
+```
+
+Now send this 37-byte JSON body with an empty string as an object key:
+
+```json
+{"items":{"":{"tags":["vip","vip"]}}}
+```
+
+When Laravel expands `items.*.tags.*` during rule parsing, it matches the empty key and validates `items..tags.0` and `items..tags.1`. Then `validateDistinct()` calls `extractDistinctValues()` to collect every sibling value for comparison. Before 12.75.0 and 13.45.0, `extractDistinctValues()` built its regex like this:
+
+```php
+$pattern = str_replace('\*', '[^.]+', preg_quote($attribute, '#'));
+
+return Arr::where(Arr::dot($attributeData), function ($value, $key) use ($pattern) {
+    return (bool) preg_match('#^'.$pattern.'\z#u', $key);
+});
+```
+
+Look at `[^.]+`. The `+` quantifier requires at least one non-dot character for every `*` segment. Because `Arr::dot()` flattens the empty key into `items..tags.0` and `items..tags.1`, there are zero characters between the two dots. Neither key matches `[^.]+`, so `extractDistinctValues()` returns an empty array. Both `"vip"` entries pass validation with zero errors.
+
+Even if the empty key sits at the leaf instead of the middle, as in `{"items":[{"tags":{"":"vip","a":"vip"}}]}`, the rule only reported one error instead of two because `items.0.tags.` was missing from the comparison set.
+
+## Bypass 2: invalid UTF-8 array keys from forms and query strings
+
+Now look one line lower at the `u` modifier in `preg_match('#^'.$pattern.'\z#u', $key)`. That single flag caused [GHSA-c7rh-m4h3-jw44](https://github.com/laravel/framework/security/advisories/GHSA-c7rh-m4h3-jw44).
+
+JSON request bodies are not affected because `json_decode()` rejects invalid UTF-8 before validation runs. Form-urlencoded bodies, multipart uploads, and query strings are a different story. PHP's `parse_str()` happily decodes percent-encoded raw bytes into array keys:
+
+```text
+items[%FF]=PROMO50&items[%FE]=PROMO50
+```
+
+When `extractDistinctValues()` runs `preg_match()` with the `u` (UTF-8) modifier against a key containing `\xFF` or `\xFE`, PCRE aborts with a UTF-8 encoding error and returns `false`. Casting `(bool) false` turns that error into `false`, which `Arr::where()` treats as "key does not match." Both `PROMO50` entries vanish from the distinct set and pass validation cleanly.
+
+<Figure
+  src="/blog/laravel-distinct-rule-bypass-and-dos/inline-1.webp"
+  alt="Comic pop-art scene of a puzzled blue validator robot holding a REGEX magnifying glass while two sneaky yellow mini-robots carry matching DUP! cards through EMPTY KEY and BAD UTF-8 holes toward a green PASS doorway, under the words SKIPPED KEYS!"
+  caption="In extractDistinctValues(), [^.]+ skipped empty segments from JSON object keys and the /u flag turned invalid UTF-8 keys into silent false matches."
+/>
+
+## DoS: why null, false, empty arrays and ignore_case went quadratic
+
+The third advisory, [GHSA-jrc9-gpx2-4p3r](https://github.com/laravel/framework/security/advisories/GHSA-jrc9-gpx2-4p3r), hits availability instead of data integrity.
+
+Before 12.75.0 and 13.45.0, `getDistinctValueGroup()` only assigned real hash buckets to strings, integers, and finite floats. Every other type fell into a catch-all `*` group:
+
+```php
+if ($ignoreCase) {
+    if (! is_string($value)) {
+        return '*';
+    }
+    // ...
+}
+if (is_string($value) && ! is_numeric($value)) {
+    return 's:'.$value;
+}
+if (is_int($value) || is_string($value) || (is_float($value) && is_finite($value))) {
+    return 'n:'.((float) $value ?: 0);
+}
+
+return '*';
+```
+
+Whenever `getDistinctValuesToCompare()` saw group `*`, it threw away bucketing and returned the entire `$values` array. So an array of `null`, `false`, `true`, or `[]` forced every element to copy and scan the whole array again. Under `distinct:ignore_case`, mixing integers with strings did the same thing: every string had to run `preg_grep()` against every integer sitting in the `*` bucket.
+
+On top of that, `Validator::getPrimaryAttribute()` walked `$this->implicitAttributes` with a linear `in_array($attribute, $parsed, true)` call on every single item. Two quadratic loops stacked on top of each other meant a roughly 220 KB JSON body could blow past PHP's default 30-second execution limit on a single unauthenticated request.
+
+## What I measured on 12.74.0, 12.75.0, 13.44.1 and 13.45.0
+
+I installed all four Laravel versions side by side on PHP 8.4.23 and ran the same standalone validator suite against each one.
+
+| Test case | 12.74.0 | 12.75.0 | 13.44.1 | 13.45.0 |
+| --- | --- | --- | --- | --- |
+| Empty key `{"items":{"":{"tags":["vip","vip"]}}}` | **Pass** (0 errors) | Fail (2 errors) | **Pass** (0 errors) | Fail (2 errors) |
+| Invalid UTF-8 `items[%FF]=PROMO50&items[%FE]=PROMO50` | **Pass** (0 errors) | Fail (2 errors) | **Pass** (0 errors) | Fail (2 errors) |
+| 20,000 `null` values (100 KB JSON, `distinct`) | 6,005.9 ms | 815.4 ms | 4,471.5 ms | 706.4 ms |
+| 20,000 `false` values (120 KB JSON, `distinct`) | 5,964.4 ms | 742.5 ms | 4,252.2 ms | 669.2 ms |
+| 5k strings + 5k ints (62.8 KB JSON, `distinct:ignore_case`) | 3,789.1 ms | 156.2 ms | 1,389.4 ms | 174.2 ms |
+| 10,000 empty arrays `[]` (30 KB JSON, `distinct`) | 1,738.1 ms | 316.3 ms | 1,121.8 ms | 331.7 ms |
+
+The scaling curve makes the quadratic blowup unmistakable. On Laravel 13.44.1, validating `false` values with `distinct` took 94.5 ms for 2,000 items, 376.1 ms for 5,000, 1,159.0 ms for 10,000, and 4,252.2 ms for 20,000. Doubling the array roughly quadrupled CPU time. On Laravel 13.45.0, the same four sizes ran in 101.9 ms, 255.3 ms, 418.2 ms, and 669.2 ms, scaling linearly. On 12.74.0 vs 12.75.0, the mixed `distinct:ignore_case` case dropped from 3,789.1 ms to 156.2 ms, a 24x speedup.
+
+## How PRs #62666, #62667 and #62668 fixed all three
+
+The two bypass fixes in [PR #62666](https://github.com/laravel/framework/pull/62666) (13.x) and [PR #62667](https://github.com/laravel/framework/pull/62667) (12.x) are surgical. In `extractDistinctValues()`, `[^.]+` becomes `[^.]*` so empty key segments match the exact same paths as rule expansion, and the `u` modifier is removed so invalid UTF-8 keys no longer abort `preg_match()`:
+
+```php
+$pattern = str_replace('\*', '[^.]*', preg_quote($attribute, '#'));
+
+return Arr::where(Arr::dot($attributeData), function ($value, $key) use ($pattern) {
+    return (bool) preg_match('#^'.$pattern.'\z#', $key);
+});
+```
+
+The performance fix rewrites how `validateDistinct()` picks comparison candidates. Instead of dumping booleans, `null`, and arrays into a giant `*` fallback, `groupDistinctValues()` groups values by how PHP compares them across three explicit modes (`strict`, `ignore_case`, and `loose`), including exact handling for large numbers above `2 ** 53` and Unicode 16 case folding.
+
+The cleverest line in `groupDistinctValues()` is the per-bucket cap:
+
+```php
+if (++$counts[$group][$identifier] <= 2) {
+    $groups[$group][$key] = $value;
+}
+```
+
+To prove an item is a duplicate, you never need more than two entries in a bucket: one might be the current `$attribute` itself, and the second confirms another key holds an equal value. For loose non-numeric values like `null` or `false`, `getDistinctValueCandidates()` caches an `equal-to:` slice capped at two matches once per validator run instead of rescanning the full array on every element.
+
+Finally, [PR #62668](https://github.com/laravel/framework/pull/62668) removes the second quadratic loop in `Validator::getPrimaryAttribute()` by caching expanded wildcard keys in `$this->implicitAttributeKeys` indexed by type and name, turning every lookup into an O(1) `isset()` check.
+
+<Figure
+  src="/blog/laravel-distinct-rule-bypass-and-dos/inline-2.webp"
+  alt="Comic pop-art scene of a confident blue guard robot behind three cyan buckets labeled MAX 2 with green checkmarks holding pairs of NULL, FALSE, and STR coins, flanked by a golden FIXED shield and a green O(N) gauge, under the words CAP AT TWO!"
+  caption="PRs #62666 and #62667 cap every distinct comparison bucket at two items and PR #62668 caches wildcard primary-attribute lookups in O(1)."
+/>
+
+## What to check in your Laravel apps this week
+
+Upgrading `laravel/framework` to at least `12.75.0` or `13.45.0` closes all three advisories at once. Even after you upgrade, four quick checks harden any endpoint that uses `distinct`:
+
+1. **Upgrade and verify the lockfile.** Run `composer show laravel/framework` in CI and production builds to confirm you are on `12.75.0+` or `13.45.0+` (latest releases are `12.78.0` and `13.49.0`).
+2. **Bound array sizes on the parent field.** Pair every wildcard `distinct` rule with `'items' => ['required', 'array', 'max:200']` so no client can hand the validator 20,000 items in the first place.
+3. **Require `list` and scalar types when you expect a list of strings.** Adding `list` on the parent rejects arbitrary string object keys like `""` or `%FF`, and adding `string` on `items.*` stops `null`, `false`, and nested `[]` payloads before `distinct` runs.
+4. **Use `distinct:strict` unless you truly want PHP loose equality.** Without `strict`, PHP's `==` treats `"0"`, `0`, `false`, and `null` as related edge cases that surprise callers and require looser grouping.
+
+## Takeaways
+
+<Takeaway>
+- Before Laravel 12.75.0 and 13.45.0, `extractDistinctValues()` used `[^.]+` and the `/u` regex modifier, letting empty JSON object keys (GHSA-w89r-9vfr-qfrm) and invalid UTF-8 form or query keys (GHSA-c7rh-m4h3-jw44) bypass `distinct`.
+- Under GHSA-jrc9-gpx2-4p3r, `null`, `false`, empty arrays, and non-strings in `distinct:ignore_case` fell out of bucketing and combined with linear `getPrimaryAttribute()` scans to create O(N^2) CPU stalls.
+- PRs #62666, #62667, and #62668 fix the regex, cap each comparison bucket at two items across `strict`, `ignore_case`, and `loose` modes, and cache wildcard primary-attribute lookups in O(1).
+- Pair `distinct` with `max` and `list` on parent arrays and explicit scalar rules on child items so oversized or weirdly keyed payloads never reach comparison logic.
+</Takeaway>
+
+Where in your Laravel codebase do you rely on `distinct` over nested wildcards or form-encoded arrays, and do those parent fields enforce `list` and `max` bounds today?
