@@ -1,0 +1,171 @@
+---
+title: "Expired Laravel signed URLs could still pass before 12.78.0"
+description: "Before Laravel 12.78.0 and 13.49.0, an expired temporary signed URL passed the signed middleware when expires came after max_input_vars other query parameters. See how PR #62811 fixed the expiry check."
+publishDate: 2026-12-29
+category: laravel
+tags: [laravel, security, production]
+featured: false
+draft: false
+heroImage:
+  url: "/blog/laravel-signed-url-expires-max-input-vars/hero-4c6bfb0f.webp"
+  alt: "Comic pop-art scene of a sneaky yellow robot pushing a long chain of glowing cyan SIG tickets toward a startled blue guard robot holding an EXPIRED ticket and an empty hourglass, beside an open green door marked 200 OK with a clock stamped EXPIRED above it, under the words STILL VALID?!"
+---
+
+You send a temporary signed URL for an invoice download, an email verification link, or an unsubscribe link, and you trust that it stops working when its `expires` time passes. Before Laravel 12.78.0 and 13.49.0, someone holding an expired link could rearrange its query string and get a 200 response anyway.
+
+{/* prettier-ignore */}
+<Summary>
+- Laravel 12.72.0 and 13.41.0 fixed [GHSA-v5ch-g375-82r6](https://github.com/laravel/framework/security/advisories/GHSA-v5ch-g375-82r6), where `expires` dropped by PHP's `max_input_vars` limit made a temporary signed URL look like it never expires. The fallback that fix added had the same limit.
+- [PR #62811](https://github.com/laravel/framework/pull/62811), released in 12.78.0 and 13.49.0 on 22 December 2026, reads `expires` from each raw query parameter on its own, so its position no longer matters.
+- In my lab on PHP 8.4.23, a 10,083-byte padded replay of an expired link returned 200 on Laravel 12.77.0 and 13.48.0, and 403 on 12.78.0 and 13.49.0. Default nginx 1.26.3 rejected the same request with 414.
+</Summary>
+
+Signed URLs are popular because they need no database row and no login. The signature proves the link was issued by your app, and `expires` proves it is still fresh. When the second check quietly stops running, the first one still passes, so nothing looks wrong in your logs except a successful request on a link that should be dead.
+
+## How the signed middleware checks expiry
+
+A temporary signed URL carries two query parameters that matter here:
+
+```text
+/plain?expires=1798555637&signature=e7c73bbd...
+```
+
+The `signed` middleware calls `hasValidSignature()`, which needs two things to be true:
+
+```php
+public function hasValidSignature(Request $request, $absolute = true, Closure|array $ignoreQuery = [])
+{
+    return $this->hasCorrectSignature($request, $absolute, $ignoreQuery)
+        && $this->signatureHasNotExpired($request);
+}
+```
+
+The two checks do not read the query string the same way. `hasCorrectSignature()` rebuilds the signed content from `QUERY_STRING`, the raw string the web server passed to PHP, and splits it on `&` itself. `signatureHasNotExpired()` starts from `$request->query('expires')`, which comes from PHP's parsed `$_GET`. That difference is where the bug lives.
+
+## The November fix and the limit it inherited
+
+[GHSA-v5ch-g375-82r6](https://github.com/laravel/framework/security/advisories/GHSA-v5ch-g375-82r6), published on 11 November 2026, described the first version of this problem. PHP stops filling `$_GET` once it has read `max_input_vars` input variables, 1000 by default. If `expires` sits past that point, `$request->query('expires')` returns `null`. The signature check still works, because it reads the raw string. And the expiry check treated a missing `expires` as a link with no expiry:
+
+```php
+return ! ($expires && Carbon::now()->getTimestamp() > $expires);
+```
+
+The fix in [PR #62349](https://github.com/laravel/framework/pull/62349), plus the Vapor follow-up in [PR #62391](https://github.com/laravel/framework/pull/62391), added a fallback. When the parsed `expires` was `null`, Laravel parsed the raw query string again:
+
+```php
+if (is_null($expires)) {
+    $queries = HeaderUtils::parseQuery(match (true) {
+        $request->server->has('VAPOR_RAW_QUERY_STRING') => $request->server->get('VAPOR_RAW_QUERY_STRING'),
+        default => $request->getQueryString() ?? '',
+    });
+
+    if (isset($queries['expires'])) {
+        $expires = $queries['expires'];
+    }
+}
+```
+
+[PR #62811](https://github.com/laravel/framework/pull/62811) explains why that was not enough: both PHP's `$_GET` and `HeaderUtils::parseQuery()` stop at `max_input_vars`. The fallback looked at the raw string, but it still handed back only the first 1000 variables. An `expires` placed after that many other parameters stayed invisible, and the link was treated as one with no expiry.
+
+## How a padded query hides expires
+
+The signature covers the query string, so you cannot just append junk. You can, however, add parameters named `signature`. When `hasCorrectSignature()` rebuilds the signed content, it drops every parameter whose name is `signature`:
+
+```php
+$queryString = (new Collection(explode('&', (string) $request->server->get('QUERY_STRING'))))
+    ->reject(function ($parameter) use ($ignoreQuery) {
+        $parameter = Str::before($parameter, '=');
+
+        if ($parameter === 'signature') {
+            return true;
+        }
+        // ...
+    })
+    ->join('&');
+```
+
+So a replay can look like this, with 999 empty `signature` entries in front:
+
+```text
+/plain?signature&signature&...&signature&signature=e7c73bbd...&expires=1798555637
+```
+
+The padding does not change the HMAC input, so the signature still matches. The real `signature=...` value sits at position 1000, the last one PHP reads, and `expires` sits at position 1001, which PHP and the old fallback both skip. The order of `signature` and `expires` does not matter to the HMAC either, because `signature` is removed before hashing.
+
+One detail matters for anyone reproducing this. If the real signature comes first and empty `signature` padding follows it, the later empty values overwrite it in `$_GET`, and the request fails the signature check instead. The real value has to be the last `signature` entry inside the limit.
+
+<Figure
+  src="/blog/laravel-signed-url-expires-max-input-vars/inline-1.webp"
+  alt="Comic pop-art scene of a startled blue clerk robot behind a counter reading a long strip of boxes labeled signature, with a red line marking the cutoff and a yellow box labeled EXPIRES hanging past it, a sly yellow robot watching from the left, and a counter sign reading max_input_vars = 1000, under the words PAST THE LIMIT!"
+  caption="PHP and the old raw query fallback both stop after max_input_vars entries, so an expires parameter placed after that point was never read."
+/>
+
+## What I measured on 12.77.0, 12.78.0, 13.48.0 and 13.49.0
+
+I installed four Laravel versions side by side on PHP 8.4.23 with the default `max_input_vars=1000`, and served each one with `php -S`. Each app issued a temporary signed URL that had already expired by one minute, behind the `signed` middleware. Then I replayed it in four forms.
+
+| Request | 12.77.0 | 12.78.0 | 13.48.0 | 13.49.0 |
+| --- | --- | --- | --- | --- |
+| Expired URL as issued | 403 | 403 | 403 | 403 |
+| Padded, real signature at #1000, `expires` at #1001 | **200** | 403 | **200** | 403 |
+| Same padding, `expires` kept in front | 403 | 403 | 403 | 403 |
+| Padded, `expires` last, but under the limit | 403 | 403 | 403 | 403 |
+
+On 12.77.0 and 13.48.0, the padded request reached the controller, and `$request->query('expires')` was `null`. The accepted query string was 10,083 bytes. The two controls show the cause: when `expires` stays inside the first 1000 parameters, or when the padding stays under the limit, every version rejects the expired link.
+
+I also put nginx 1.26.3 in front of the same apps:
+
+| Front end | 12.77.0 padded replay | 12.78.0 padded replay |
+| --- | --- | --- |
+| PHP built-in server, no proxy | **200** | 403 |
+| nginx, default `large_client_header_buffers 4 8k` | 414 | 414 |
+| nginx, `large_client_header_buffers 4 16k` | **200** | 403 |
+
+Default nginx refused the long request line with 414 before PHP saw it. The nginx docs say a request line cannot exceed the size of one buffer, 8k by default. Apache's `LimitRequestLine` defaults to 8190 bytes. So a default web server blocks this exact replay, which matches the workaround note in the November advisory. A server or proxy configured to allow longer request lines does not.
+
+## What PR #62811 changed
+
+The fix keeps the fallback, but parses the raw query one parameter at a time:
+
+```php
+if (is_null($expires)) {
+    $queryString = match (true) {
+        $request->server->has('VAPOR_RAW_QUERY_STRING') => $request->server->get('VAPOR_RAW_QUERY_STRING'),
+        default => (string) $request->server->get('QUERY_STRING'),
+    };
+
+    foreach (explode('&', (string) $queryString) as $parameter) {
+        $query = HeaderUtils::parseQuery($parameter);
+
+        if (array_key_exists('expires', $query)) {
+            $expires = $query['expires'];
+        }
+    }
+}
+```
+
+Each call to `HeaderUtils::parseQuery()` now sees a single parameter, so the `max_input_vars` cap never cuts the loop short. The last `expires` in the raw string wins, the same way repeated keys behave in a parsed query. The PR notes that array values are still rejected by the guard from [PR #62411](https://github.com/laravel/framework/pull/62411), which returns false when `expires` is not a string. It also switched the default source from `getQueryString()` to `QUERY_STRING`, which is what `hasCorrectSignature()` already reads.
+
+<Figure
+  src="/blog/laravel-signed-url-expires-max-input-vars/inline-2.webp"
+  alt="Comic pop-art scene of a confident blue guard robot holding a magnifying glass labeled Expires over a long curling strip of query parameter boxes, next to a golden shield labeled FIXED, a green check mark, a ticket stamped EXPIRED, and a red gear labeled 403, under the words READ ONE BY ONE!"
+  caption="PR #62811 splits the raw query string on & and parses each parameter on its own, so expires is found no matter how many parameters come before it."
+/>
+
+## What to check in your Laravel apps this week
+
+1. **Upgrade to 12.78.0 or 13.49.0 or later.** Run `composer show laravel/framework` in your build to confirm the version in your lockfile.
+2. **List every route behind `signed`.** Temporary links for downloads, email verification, invitations, and unsubscribe pages are the ones with an `expires` value to hide.
+3. **Keep request line limits tight at the edge.** If you raised nginx `large_client_header_buffers` or Apache `LimitRequestLine` for long URLs, check that you still need the larger value.
+4. **Treat old temporary links as sensitive.** Anyone who received a temporary signed URL before the upgrade could replay it after expiry on an affected version, so keep expiries short for links that grant access to private files.
+
+## Takeaways
+
+<Takeaway>
+- Before Laravel 12.78.0 and 13.49.0, `signatureHasNotExpired()` could miss an `expires` parameter placed after `max_input_vars` other query parameters, because both `$_GET` and the raw query fallback stopped at that limit.
+- Padding the query with parameters named `signature` does not break the HMAC, because `hasCorrectSignature()` drops them before hashing.
+- In the lab, a 10,083-byte padded replay of an expired link returned 200 on 12.77.0 and 13.48.0 and 403 on 12.78.0 and 13.49.0. Default nginx 1.26.3 answered 414, while nginx with 16k buffers passed it through.
+- PR #62811 parses each raw query parameter separately, so `expires` is read wherever it sits.
+</Takeaway>
+
+Which of your signed routes hand out temporary links to private files, and how long do those links stay valid after you send them?
